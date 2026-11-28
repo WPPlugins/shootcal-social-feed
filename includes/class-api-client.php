@@ -41,6 +41,7 @@ class Api_Client {
 		$items      = array();
 		$after      = '';
 		$seen       = array();
+		$has_rows   = false;
 
 		for ( $page = 0; $page < self::MAX_PAGES && count( $items ) < $scan_limit; $page++ ) {
 			$query = array(
@@ -57,7 +58,11 @@ class Api_Client {
 				return $response;
 			}
 
-			$data = isset( $response['data'] ) && is_array( $response['data'] ) ? $response['data'] : array();
+			$data = $response['data'] ?? null;
+			if ( ! is_array( $data ) || array_values( $data ) !== $data ) {
+				return self::invalid_media();
+			}
+			$has_rows = $has_rows || ! empty( $data );
 			foreach ( $data as $item ) {
 				if ( is_array( $item ) ) {
 					$items[] = $item;
@@ -67,9 +72,30 @@ class Api_Client {
 				}
 			}
 
-			$next_after = $response['paging']['cursors']['after'] ?? '';
-			$next_after = is_string( $next_after ) ? $next_after : '';
-			if ( '' === $next_after || isset( $seen[ $next_after ] ) || empty( $data ) ) {
+			if ( count( $items ) >= $scan_limit ) {
+				break;
+			}
+
+			$paging = $response['paging'] ?? array();
+			if ( ! self::is_paging_object( $paging ) ) {
+				return self::invalid_pagination();
+			}
+			$cursors = $paging['cursors'] ?? array();
+			if ( ! self::is_paging_object( $cursors ) ) {
+				return self::invalid_pagination();
+			}
+			$next       = $paging['next'] ?? '';
+			$next_after = $cursors['after'] ?? '';
+			if ( ! is_string( $next ) || ! is_string( $next_after ) ) {
+				return self::invalid_pagination();
+			}
+			$can_continue = '' !== $next_after && ! isset( $seen[ $next_after ] );
+			if ( '' !== $next && ( ! $can_continue || $page + 1 >= self::MAX_PAGES ) ) {
+				return self::invalid_pagination();
+			}
+			// Only the local cursor is sent, never the provider-supplied URL.
+			// Legacy cursor-only responses can follow a populated page.
+			if ( ! $can_continue || ( '' === $next && empty( $data ) ) ) {
 				break;
 			}
 
@@ -77,7 +103,26 @@ class Api_Client {
 			$after               = $next_after;
 		}
 
-		return array_slice( $items, 0, $scan_limit );
+		return $has_rows && empty( $items ) ? self::invalid_media() : array_slice( $items, 0, $scan_limit );
+	}
+
+	private static function invalid_media(): \WP_Error {
+		return new \WP_Error(
+			'shootcal_instagram_invalid_media',
+			__( 'Instagram returned an unreadable media list. The previous cache was preserved.', 'shootcal-social-feed' )
+		);
+	}
+
+	/** JSON is decoded associatively. Both {} and [] decode to an empty array. */
+	private static function is_paging_object( mixed $value ): bool {
+		return is_array( $value ) && ( array() === $value || array_values( $value ) !== $value );
+	}
+
+	private static function invalid_pagination(): \WP_Error {
+		return new \WP_Error(
+			'shootcal_instagram_invalid_pagination',
+			__( 'Instagram returned incomplete pagination. The previous cache was preserved.', 'shootcal-social-feed' )
+		);
 	}
 
 	private function versioned_url( string $path ): string {
